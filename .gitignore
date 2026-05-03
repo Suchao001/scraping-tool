@@ -1,0 +1,13 @@
+# credentials — ห้าม commit เด็ดขาด
+scrapers/cookies.json
+
+# python
+.venv/
+__pycache__/
+*.pyc
+
+# output & debug
+output/
+*.png
+*.html
+*.json

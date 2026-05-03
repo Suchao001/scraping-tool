@@ -1,0 +1,4 @@
+#!/bin/zsh
+# usage: ./run scrapers/hackernews.py
+#        ./run scrapers/threads_feed.py --limit 10
+.venv/bin/python3 "$@"
