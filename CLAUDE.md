@@ -7,7 +7,6 @@ Playwright-based web scraping tool. Three scrapers, all run via `./run` or `make
 ## Commands
 
 ```bash
-./run scrapers/hackernews.py              # scrape HN top 10
 ./run scrapers/threads_profile.py --user zuck
 ./run scrapers/threads_feed.py            # For You feed, Thai posts only
 
@@ -20,7 +19,6 @@ make threads-feed
 
 ```
 scrapers/
-  hackernews.py          # public, no auth
   threads_profile.py     # public profile, no auth
   threads_feed.py        # For You feed, requires cookies.json
   cookies.json           # session cookies (gitignored)
@@ -45,7 +43,6 @@ All scrapers write JSON to `output/`. File names: `thai_feed.json`, `threads_<us
 
 ## Data extraction
 
-- `hackernews.py` — DOM selectors (`article.athing`)
 - `threads_profile.py` — parse JSON embedded in `<script>` tags
 - `threads_feed.py` — intercept `graphql/query` responses via `page.on("response", ...)`, then recursive walk to find `thread_items`
 

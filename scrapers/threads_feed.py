@@ -2,6 +2,8 @@
 Threads For You feed → filter Thai posts → random 10
 Usage: ./run scrapers/threads_feed.py
        ./run scrapers/threads_feed.py --limit 20 --scroll 15
+       ./run scrapers/threads_feed.py --comments
+       ./run scrapers/threads_feed.py --comments --max-comments 10
 """
 
 import json
@@ -34,7 +36,10 @@ def is_thai(text: str) -> bool:
     return bool(re.search(r"[฀-๿]", text))
 
 
-def parse_post(post: dict) -> dict | None:
+_raw_posts: list[dict] = []  # collects raw post dicts when --raw is set
+
+
+def parse_post(post: dict, collect_raw: bool = False) -> dict | None:
     fragments = (
         post.get("text_post_app_info", {})
         .get("text_fragments", {})
@@ -49,16 +54,46 @@ def parse_post(post: dict) -> dict | None:
         return None
     code = post.get("code", "")
     user = post.get("user", {}).get("username", "")
-    return {
+    app_info = post.get("text_post_app_info", {})
+    parsed = {
         "username": user,
         "text": text[:500],
         "taken_at": post.get("taken_at", 0),
         "url": f"https://www.threads.com/@{user}/post/{code}",
         "scraped_at": datetime.now().isoformat(),
+        "like_count": post.get("like_count"),
+        "reply_count": app_info.get("direct_reply_count"),
+        "repost_count": app_info.get("repost_count"),
+        "quote_count": app_info.get("quote_count"),
+        "has_media": bool(post.get("image_versions2") or post.get("video_versions")),
+    }
+    if collect_raw and is_thai(text) and len(_raw_posts) < 3:
+        _raw_posts.append(post)
+    return parsed
+
+
+def parse_comment(post: dict) -> dict | None:
+    fragments = (
+        post.get("text_post_app_info", {})
+        .get("text_fragments", {})
+        .get("fragments", [])
+    )
+    text = "".join(
+        f.get("plaintext", "") or
+        "@" + (f.get("mention_fragment") or {}).get("mentioned_user", {}).get("username", "")
+        for f in fragments
+    ).strip()
+    if not text:
+        return None
+    return {
+        "username": post.get("user", {}).get("username", ""),
+        "text": text[:300],
+        "taken_at": post.get("taken_at", 0),
+        "like_count": post.get("like_count"),
     }
 
 
-def find_thread_items(obj) -> list[dict]:
+def find_thread_items(obj, collect_raw: bool = False) -> list[dict]:
     """Recursively find all thread_items in any nested JSON structure"""
     results = []
     if isinstance(obj, dict):
@@ -66,25 +101,68 @@ def find_thread_items(obj) -> list[dict]:
             for item in obj["thread_items"]:
                 post = item.get("post", {})
                 if post:
-                    parsed = parse_post(post)
+                    parsed = parse_post(post, collect_raw=collect_raw)
                     if parsed:
                         results.append(parsed)
         for v in obj.values():
-            results.extend(find_thread_items(v))
+            results.extend(find_thread_items(v, collect_raw=collect_raw))
     elif isinstance(obj, list):
         for item in obj:
-            results.extend(find_thread_items(item))
+            results.extend(find_thread_items(item, collect_raw=collect_raw))
     return results
 
 
-def extract_from_graphql(data: dict) -> list[dict]:
-    return find_thread_items(data)
+def extract_from_graphql(data: dict, collect_raw: bool = False) -> list[dict]:
+    return find_thread_items(data, collect_raw=collect_raw)
+
+
+def fetch_comments(page, post_url: str, post_code: str, max_comments: int) -> list[dict]:
+    collected: list[dict] = []
+
+    def handle(response):
+        if "graphql" not in response.url:
+            return
+        try:
+            data = response.json()
+            _collect_replies(data, post_code, collected)
+        except Exception:
+            pass
+
+    page.on("response", handle)
+    page.goto(post_url, wait_until="domcontentloaded", timeout=30000)
+    page.wait_for_timeout(2500)
+    page.remove_listener("response", handle)
+
+    return collected[:max_comments]
+
+
+def _collect_replies(obj, main_code: str, results: list[dict]) -> None:
+    """Walk JSON and collect thread_items that are NOT the main post."""
+    if isinstance(obj, dict):
+        if "thread_items" in obj:
+            for item in obj["thread_items"]:
+                post = item.get("post", {})
+                if post and post.get("code") != main_code:
+                    parsed = parse_comment(post)
+                    if parsed:
+                        results.append(parsed)
+        for v in obj.values():
+            _collect_replies(v, main_code, results)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_replies(item, main_code, results)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--scroll", type=int, default=15)
+    parser.add_argument("--raw", action="store_true",
+                        help="dump raw JSON of first 3 Thai posts to output/raw_sample.json")
+    parser.add_argument("--comments", action="store_true",
+                        help="fetch comments for each selected post")
+    parser.add_argument("--max-comments", type=int, default=5,
+                        dest="max_comments")
     args = parser.parse_args()
 
     if not COOKIES_FILE.exists():
@@ -114,7 +192,7 @@ def main():
                 return
             try:
                 data = response.json()
-                posts = extract_from_graphql(data)
+                posts = extract_from_graphql(data, collect_raw=args.raw)
                 if posts:
                     all_posts.extend(posts)
             except Exception:
@@ -136,35 +214,52 @@ def main():
                 if len(thai_so_far) >= args.limit * 3:
                     break
 
+        # dedupe before fetching comments
+        seen, unique = set(), []
+        for p in all_posts:
+            if p["url"] not in seen:
+                seen.add(p["url"])
+                unique.append(p)
+
+        thai_posts = [p for p in unique if is_thai(p["text"])]
+
+        print(f"\nTotal posts: {len(unique)}")
+        print(f"Thai posts:  {len(thai_posts)}")
+
+        if not thai_posts:
+            print("No Thai posts found — session expired? Re-export cookies")
+            browser.close()
+            return
+
+        selected = random.sample(thai_posts, min(args.limit, len(thai_posts)))
+
+        if args.comments:
+            print(f"\nFetching comments (max {args.max_comments} per post)...")
+            for i, post in enumerate(selected, 1):
+                code = post["url"].split("/post/")[-1]
+                print(f"  [{i}/{len(selected)}] {post['url']}")
+                post["comments"] = fetch_comments(page, post["url"], code, args.max_comments)
+                print(f"           → {len(post['comments'])} comments")
+
         browser.close()
-
-    # dedupe
-    seen, unique = set(), []
-    for p in all_posts:
-        if p["url"] not in seen:
-            seen.add(p["url"])
-            unique.append(p)
-
-    thai_posts = [p for p in unique if is_thai(p["text"])]
-
-    print(f"\nTotal posts: {len(unique)}")
-    print(f"Thai posts:  {len(thai_posts)}")
-
-    if not thai_posts:
-        print("No Thai posts found — session expired? Re-export cookies")
-        return
-
-    selected = random.sample(thai_posts, min(args.limit, len(thai_posts)))
 
     output = Path("output/thai_feed.json")
     output.parent.mkdir(exist_ok=True)
     output.write_text(json.dumps(selected, ensure_ascii=False, indent=2))
+
+    if args.raw and _raw_posts:
+        raw_out = Path("output/raw_sample.json")
+        raw_out.write_text(json.dumps(_raw_posts, ensure_ascii=False, indent=2))
+        print(f"Raw sample ({len(_raw_posts)} posts) → {raw_out}")
 
     print(f"\nSaved {len(selected)} posts → {output}\n")
     for i, p in enumerate(selected, 1):
         dt = datetime.fromtimestamp(p["taken_at"]).strftime("%H:%M") if p["taken_at"] else "?"
         print(f"[{i}] @{p['username']} ({dt})")
         print(f"     {p['text'][:100]}")
+        if args.comments and p.get("comments"):
+            for c in p["comments"]:
+                print(f"       ↳ @{c['username']}: {c['text'][:80]}")
         print()
 
 
